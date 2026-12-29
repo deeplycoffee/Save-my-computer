@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>个人电脑维护中心 · Save My Computer</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="staticBanner" class="static-banner hidden"></div>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">PC</div>
+        <div>
+          <div class="brand-title">电脑维护中心</div>
+          <div class="brand-sub">Save My Computer · 非驻留</div>
+        </div>
+      </div>
+      <nav id="navList" class="nav-list" aria-label="主导航">
+        <button class="nav-btn active" data-tab="overview"><span class="nav-icon">◈</span>总览</button>
+        <button class="nav-btn" data-tab="performance"><span class="nav-icon">▣</span>性能与硬件</button>
+        <button class="nav-btn" data-tab="startup"><span class="nav-icon">↻</span>启动与后台<span id="navStartupBadge" class="nav-badge hidden"></span></button>
+        <button class="nav-btn" data-tab="changes"><span class="nav-icon">≋</span>变化追踪<span id="navChangeBadge" class="nav-badge hidden"></span></button>
+        <button class="nav-btn" data-tab="storage"><span class="nav-icon">◫</span>存储与缓存</button>
+        <button class="nav-btn" data-tab="system"><span class="nav-icon">⊕</span>系统与安全</button>
+        <button class="nav-btn" data-tab="software"><span class="nav-icon">▤</span>已装软件</button>
+        <button class="nav-btn" data-tab="maintenance"><span class="nav-icon">⚙</span>维护与恢复</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="safety-note">
+          <strong>安全边界</strong>
+          <p>不自动清理文件、不改注册表、不强杀进程。每次操作都要你核对并输入确认短语。</p>
+        </div>
+        <div id="serverModeLabel" class="server-mode">加载中…</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">总览</h1>
+          <div id="pageSubtitle" class="page-subtitle">正在读取体检数据…</div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btnQuickScan" class="btn btn-primary">快速体检</button>
+          <button id="btnDeepScan" class="btn" title="包含物理盘健康与组件存储分析，耗时更长">深度体检</button>
+          <button id="btnOpenReport" class="btn btn-ghost">离线报告</button>
+          <button id="btnTheme" class="btn btn-ghost" title="切换深浅色主题">主题</button>
+          <button id="btnStopServer" class="btn btn-danger-outline">安全退出后台</button>
+        </div>
+      </header>
+
+      <div id="scanProgress" class="scan-progress hidden" role="status">
+        <div class="spinner"></div>
+        <div class="scan-progress-text">
+          <strong id="scanStageText">正在采集体检数据…</strong>
+          <span id="scanElapsed">已用时 0 秒 · 体检过程只读，不会修改系统设置</span>
+        </div>
+      </div>
+
+      <div id="appContent" class="content"></div>
+    </main>
+  </div>
+
+  <div id="selectionBar" class="selection-bar hidden">
+    <div>
+      <strong id="selectionCount">已选择 0 项</strong>
+      <span id="selectionSummary" class="selection-summary"></span>
+    </div>
+    <div class="selection-actions">
+      <button id="btnClearSelection" class="btn btn-ghost">清空选择</button>
+      <button id="btnPreviewSelection" class="btn btn-primary">预览并确认执行</button>
+    </div>
+  </div>
+
+  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modalTitle">确认操作</h2>
+        <button id="modalCloseX" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <div id="toastBox" class="toast-box" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

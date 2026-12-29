@@ -1,0 +1,10 @@
+{
+  "idleTimeoutMinutes": 10,
+  "projectRoots": ["C:\\code"],
+  "staleNodeModulesDays": 90,
+  "scheduleDay": "Sunday",
+  "scheduleTime": "20:00",
+  "weeklyTaskName": "SaveMyComputer-WeeklyReminder",
+  "confirmPhrase": "确认",
+  "ports": [18765, 18784]
+}
