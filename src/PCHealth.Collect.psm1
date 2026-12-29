@@ -50,8 +50,8 @@ function Get-StartupApprovedInfo([string]$Location, [string]$Name, [string]$Comm
         $regRun = Convert-HivePath $Location
         if ($regRun -match '(?i)^(.*)\\CurrentVersion\\Run(32)?$') {
             $base = $Matches[1]
-            $saBase = $base + '\Explorer\StartupApproved'
-            $candidates = @($saBase + '\Run', $saBase + '\Run32')
+            $saBase = $base + '\CurrentVersion\Explorer\StartupApproved'
+            $candidates = @(($saBase + '\Run'), ($saBase + '\Run32'))
             $defaultPath = ($saBase + '\Run')
         }
     } else {
@@ -1097,5 +1097,5 @@ function Invoke-HealthScan {
 
 Export-ModuleMember -Function @(
     'Invoke-HealthScan', 'Export-StandaloneHtml', 'Get-ExecutablePathFromCommand',
-    'Get-StartupData', 'Get-ServiceData', 'Get-TaskData', 'Get-CacheCandidates'
+    'Get-StartupData', 'Get-ServiceData', 'Get-TaskData', 'Get-CacheCandidates', 'Get-StartupApprovedInfo'
 )

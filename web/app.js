@@ -903,15 +903,29 @@
         '<button class="btn btn-ghost" data-action="modal-close-force">完成并关闭</button>');
       clearSelection();
       state.highlightKeys.clear();
-      try {
-        state.catalog = (await api('/api/catalog', null, 'GET')).catalog || state.catalog;
-      } catch (e) { /* 后台目录刷新失败不影响结果 */ }
-      if (state.tab === 'maintenance') renderCurrentTab();
+      await refreshAfterMaintenance();
     } catch (err) {
       state.modalBusy = false;
       closeModal(true);
-      showInfoModal('本次维护未执行成功', '<div class="alert-box crit">' + esc(err.message) + '</div><p class="small muted">请核对确认短语与计划有效期。已执行成功的单个项目不会自动回滚，可在“维护与恢复”页查看可恢复备份。</p>');
+      showInfoModal('本次维护未全部完成', '<div class="alert-box crit">' + esc(err.message) + '</div><p class="small muted">已执行成功的项目不会自动回滚；列表已按系统真实状态重新核对。如需撤销可在“维护与恢复”页恢复备份。</p>');
+      await refreshAfterMaintenance();
     }
+  }
+
+  async function refreshAfterMaintenance() {
+    try {
+      const s = await api('/api/startup/refresh', {});
+      if (s && s.startup && state.snapshot) {
+        state.snapshot.startup = s.startup;
+        state.snapshot.startup.enabledCount = arr(s.startup.items).filter(x => x.enabled).length;
+        state.snapshot.startup.disabledCount = arr(s.startup.items).filter(x => !x.enabled).length;
+        state.snapshot.startup.recommendedDisableCount = arr(s.startup.items).filter(x => x.enabled && x.recommendedDisable).length;
+      }
+    } catch (e) { /* 轻量刷新失败再退化为重渲染 */ }
+    try {
+      state.catalog = (await api('/api/catalog', null, 'GET')).catalog || state.catalog;
+    } catch (e) { /* 后台目录刷新失败不影响结果 */ }
+    renderCurrentTab();
   }
 
   /* ---------- 事件绑定 ---------- */

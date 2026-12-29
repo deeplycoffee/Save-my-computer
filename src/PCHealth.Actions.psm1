@@ -277,11 +277,17 @@ function Get-SettingsCatalog($Snapshot) {
     return @($items)
 }
 
-function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches) {
+function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches, [string[]]$Sections = $null) {
     $latest = Read-JsonFile -Path (Join-Path $DataDir 'latest.json') -Default $null
     $catalog = New-Object System.Collections.ArrayList
+    $needStartup = ($null -eq $Sections -or ($Sections -contains 'startup'))
+    $needService = ($null -eq $Sections -or ($Sections -contains 'service'))
+    $needTask = ($null -eq $Sections -or ($Sections -contains 'task'))
+    $needCleanup = ($null -eq $Sections -or ($Sections -contains 'cleanup'))
+    $needSetting = ($null -eq $Sections -or ($Sections -contains 'setting'))
 
-    $st = if ($FreshCaches -or -not $latest) { Get-StartupData $DataDir } else { $latest.startup }
+    if ($needStartup) {
+    $st = if ($FreshCaches -or -not $latest -or -not $latest.startup) { Get-StartupData $DataDir } else { $latest.startup }
     foreach ($s in @($st.items)) {
         $common = @{
             category = '开机自启动'; effectType = 'state'; expectedBytes = [int64]0
@@ -302,7 +308,10 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches) {
         }))
     }
 
-    $svc = if ($FreshCaches -or -not $latest) { Get-ServiceData } else { $latest.services }
+    }
+
+    if ($needService) {
+    $svc = if ($FreshCaches -or -not $latest -or -not $latest.services) { Get-ServiceData } else { $latest.services }
     foreach ($sv in @($svc.items)) {
         if ($sv.startMode -eq 'Auto') {
             [void]$catalog.Add([pscustomobject]@{
@@ -324,7 +333,10 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches) {
         }
     }
 
-    $tk = if ($FreshCaches -or -not $latest) { Get-TaskData } else { $latest.tasks }
+    }
+
+    if ($needTask) {
+    $tk = if ($FreshCaches -or -not $latest -or -not $latest.tasks) { Get-TaskData } else { $latest.tasks }
     foreach ($t in @($tk.items)) {
         if (-not $t.safeToDisable) { continue }
         $needAdmin = ([string]::IsNullOrWhiteSpace($t.userId) -or $t.userId -eq 'SYSTEM' -or $t.userId -eq 'S-1-5-18')
@@ -348,7 +360,11 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches) {
         })
     }
 
-    $caches = if ($FreshCaches -or -not $latest) { @(Get-CacheCandidates) } else { @($latest.storage.caches) }
+    }
+
+    if ($needCleanup) {
+    # 预览阶段直接引用快照中的缓存体积与定义（执行阶段会再次实时扫描并校验锁定/路径），避免预览卡顿
+    $caches = if ($latest -and $latest.storage -and $latest.storage.caches) { @($latest.storage.caches) } else { @(Get-CacheCandidates) }
     foreach ($c in $caches) {
         if (-not $c.cleanable) { continue }
         [void]$catalog.Add([pscustomobject]@{
@@ -360,6 +376,7 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches) {
             effectType = 'disk'; expectedBytes = [int64]$c.reclaimableBytes; targetId = $c.id
             details = @($c.paths) + @("预计可释放（过滤锁定/新文件后）：约 $([math]::Round($c.reclaimableBytes/1MB,1)) MB", "影响说明：$($c.impactNote)")
         })
+    }
     }
 
     if ($latest -and $latest.storage -and $latest.storage.staleNodeModules) {
@@ -399,9 +416,11 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches) {
         }
     }
 
-    foreach ($si in @(Get-SettingsCatalog $latest)) {
-        $si | Add-Member -NotePropertyName targetId -NotePropertyValue $si.id
-        [void]$catalog.Add($si)
+    if ($needSetting) {
+        foreach ($si in @(Get-SettingsCatalog $latest)) {
+            $si | Add-Member -NotePropertyName targetId -NotePropertyValue $si.id
+            [void]$catalog.Add($si)
+        }
     }
 
     $ws = Get-WeeklyReminderStatus $DataDir (Split-Path -Parent $PSScriptRoot)
@@ -616,7 +635,7 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
             $apprPath = if ($fresh.approvedPath) { [string]$fresh.approvedPath } else { [string]$fresh.registryPath }
             $valName = [string]$fresh.valueName
             if (-not $fresh.approvedPath) {
-                if ($fresh.registryPath -match '(?i)^(.*)\\CurrentVersion\\Run(32)?$') { $apprPath = $Matches[1] + '\Explorer\StartupApproved\Run' }
+                if ($fresh.registryPath -match '(?i)^(.*)\\CurrentVersion\\Run(32)?$') { $apprPath = $Matches[1] + '\CurrentVersion\Explorer\StartupApproved\Run' }
             }
             $rec = New-RegistryBackupRecord $apprPath $valName
             $bytes = New-Object byte[] 12
@@ -802,9 +821,9 @@ function Write-PlanResult($Plan, [string]$PlanPath, $Results) {
     $failCount = @($Results | Where-Object { $_.status -eq 'failed' -or $_.status -eq 'blocked' }).Count
     [int64]$freed = 0
     foreach ($r in $Results) { if ($r.freedBytes) { $freed += [int64]$r.freedBytes } }
-    $plan.executed = $true
-    $plan.finishedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    $plan.results = @($Results)
+    $plan | Add-Member -NotePropertyName executed -NotePropertyValue $true -Force
+    $plan | Add-Member -NotePropertyName finishedAt -NotePropertyValue (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') -Force
+    $plan | Add-Member -NotePropertyName results -NotePropertyValue @($Results) -Force
     Write-JsonFile -Path $PlanPath -Data $Plan -Depth 16
     return [pscustomobject]@{
         planId = $Plan.planId; kind = $Plan.kind; startedAt = $Plan.startedAt; finishedAt = $Plan.finishedAt
@@ -819,7 +838,17 @@ function Invoke-PlanPrepare([string]$DataDir, $Request, [string]$ProjectRoot) {
     if ($planId -notmatch '^[0-9a-fA-F]{32}$') { throw '非法 planId' }
     $itemsIn = @($Request.items)
     if ($itemsIn.Count -lt 1 -or $itemsIn.Count -gt 100) { throw '单次维护项目数量需在 1 到 100 之间' }
-    $catalog = Get-MaintenanceCatalog $DataDir -FreshCaches
+    # 仅刷新/加载本次请求涉及的分区，避免点“预览”也全量扫描缓存和任务列表（原来约 12~30 秒）
+    $sections = New-Object System.Collections.Generic.List[string]
+    foreach ($it0 in $itemsIn) {
+        $k0 = [string]$it0.kind
+        if ($k0 -like 'startup.*') { if (-not $sections.Contains('startup')) { $sections.Add('startup') } }
+        elseif ($k0 -like 'service.*') { if (-not $sections.Contains('service')) { $sections.Add('service') } }
+        elseif ($k0 -like 'task.*') { if (-not $sections.Contains('task')) { $sections.Add('task') } }
+        elseif ($k0 -eq 'cleanup') { if (-not $sections.Contains('cleanup')) { $sections.Add('cleanup') } }
+        elseif ($k0 -like 'setting.*') { if (-not $sections.Contains('setting')) { $sections.Add('setting') } }
+    }
+    $catalog = Get-MaintenanceCatalog $DataDir -FreshCaches -Sections @($sections)
     $map = @{}
     foreach ($c in $catalog) { $map["$($c.kind)|$($c.id)"] = $c }
     $prepared = New-Object System.Collections.ArrayList
@@ -903,10 +932,15 @@ function Invoke-PlanExecute([string]$DataDir, $Request, [string]$ProjectRoot) {
     }
     $plan.restorePoint = [pscustomobject]$restorePoint
 
-    # 建立执行上下文（仅刷新一次，逐项执行前仍对目标做单独验证）
+    # 按需建立执行上下文：没有清理项就不扫描缓存目录，没有自启动项就不枚举启动项
     $ctx = @{ caches=@{}; startup=@{}; services=@{}; tasks=@{} }
-    foreach ($c in @(Get-CacheCandidates)) { $ctx.caches[$c.id] = $c }
-    foreach ($s in @((Get-StartupData $DataDir).items)) { $ctx.startup[$s.id] = $s }
+    $enabledItems = @($plan.items | Where-Object { [bool]$_.enabled })
+    if (@($enabledItems | Where-Object { $_.kind -eq 'cleanup' }).Count -gt 0) {
+        foreach ($c in @(Get-CacheCandidates)) { $ctx.caches[$c.id] = $c }
+    }
+    if (@($enabledItems | Where-Object { ([string]$_.kind).StartsWith('startup.') }).Count -gt 0) {
+        foreach ($s in @((Get-StartupData $DataDir).items)) { $ctx.startup[$s.id] = $s }
+    }
 
     $results = New-Object System.Collections.ArrayList
     $manifestItems = New-Object System.Collections.ArrayList

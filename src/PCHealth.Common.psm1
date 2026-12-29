@@ -181,7 +181,7 @@ function Clear-SafeCacheContents {
     }
     if (-not $matchedTarget) { throw "目标不在精确白名单中: $fullTarget" }
 
-    $protected = @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:WINDIR, 'C:\Windows\System32', $env:USERPROFILE + '\Documents', $env:USERPROFILE + '\Downloads')
+    $protected = @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:WINDIR, 'C:\Windows\System32', ($env:USERPROFILE + '\Documents'), ($env:USERPROFILE + '\Downloads'))
     foreach ($prot in $protected) {
         $p = ConvertTo-FullPathSafe $prot
         if ($p -and $fullTarget.Equals($p, [System.StringComparison]::OrdinalIgnoreCase)) { throw "目标属于受保护目录: $fullTarget" }

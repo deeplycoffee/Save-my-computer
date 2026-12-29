@@ -5,6 +5,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $projectRoot 'src\PCHealth.Common.psm1')
+Import-Module (Join-Path $projectRoot 'src\PCHealth.Collect.psm1')
 Import-Module (Join-Path $projectRoot 'src\PCHealth.Actions.psm1')
 
 $script:Passed = 0
@@ -119,8 +120,31 @@ try {
     $afterCheck = Read-JsonFile -Path $planFile
     Assert-True (-not [bool]$afterCheck.executed) '被拒绝的过期计划未标记已执行'
 
+    Write-Host '== 4b. 端到端执行与封存（全部项目预设为禁用跳过，绝不触碰真实系统） =='
+    $execPid = ('d' * 32)
+    Invoke-PlanPrepare $tempData ([pscustomobject]@{
+        planId = $execPid; createRestorePoint = $false
+        items = @([pscustomobject]@{ kind = 'cleanup'; id = 'user_temp'; options = @{} })
+    }) $projectRoot | Out-Null
+    $epFile = Join-Path $tempData "plans\$execPid.json"
+    $epObj = Read-JsonFile -Path $epFile
+    $epObj.items[0].enabled = $false
+    $epObj.items[0].blockReason = '单元测试预设跳过'
+    Write-JsonFile -Path $epFile -Data $epObj
+    $execRes = Invoke-PlanExecute $tempData ([pscustomobject]@{ planId = $execPid; confirmPhrase = '确认' }) $projectRoot
+    $savedPlan = Read-JsonFile -Path $epFile
+    Assert-True ($execRes.totals.skipped -eq 1 -and @($execRes.items).Count -eq 1) 'Invoke-PlanExecute 正常返回结果汇总对象'
+    Assert-True ([bool]$savedPlan.executed -and @($savedPlan.results).Count -eq 1) '计划执行后已封存 executed=true 且 results 已持久化'
+    Assert-Throws { Invoke-PlanExecute $tempData ([pscustomobject]@{ planId = $execPid; confirmPhrase = '确认' }) $projectRoot | Out-Null } '已执行计划不可重复执行（防重放）'
+
+    Write-Host '== 4c. 启动项 StartupApproved 路径必须包含 CurrentVersion =='
+    $apprInfo = Get-StartupApprovedInfo 'HKU\S-1-5-21-9999999999-999999999-999999999-9999\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'NonExistentTestItem' ''
+    Assert-True ($apprInfo.DefaultPath -like '*\CurrentVersion\Explorer\StartupApproved\Run*') 'StartupApproved 默认写入路径包含 CurrentVersion（防止误写到 Windows\\Explorer 伪路径）'
+
     Write-Host '== 5. 目录读取与备份清单（只读） =='
-    $bundles = @(Get-BackupBundles $tempData)
+    $cleanData = Join-Path $tempRoot 'clean-data'
+    Initialize-Directory $cleanData
+    $bundles = @(Get-BackupBundles $cleanData)
     Assert-True ($bundles.Count -eq 0) '空数据目录读取备份清单为空数组'
 
     Write-Host '== 6. 每周提醒周期、开机补提醒与「本期不再提醒」逻辑（仅 DryRun 不弹窗） =='

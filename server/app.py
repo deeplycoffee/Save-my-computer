@@ -290,6 +290,12 @@ def make_handler(state: AppState):
                     self._send_json(200, {"ok": True, "plan": plan})
                     return
 
+                if clean_path == "/api/startup/refresh":
+                    info = call_worker("refresh-startup", state.data_dir, {}, timeout=30)
+                    state.invalidate_catalog()
+                    self._send_json(200, {"ok": True, "startup": info})
+                    return
+
                 if clean_path == "/api/reminder/snooze":
                     info = call_worker("reminder-snooze", state.data_dir, {}, timeout=30)
                     state.invalidate_catalog()

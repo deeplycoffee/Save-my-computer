@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('prepare', 'execute', 'undo-prepare', 'undo-execute', 'catalog', 'schedule-status', 'reminder-snooze', 'open-tool')]
+    [ValidateSet('prepare', 'execute', 'undo-prepare', 'undo-execute', 'catalog', 'schedule-status', 'reminder-snooze', 'refresh-startup', 'open-tool')]
     [string]$Command,
     [string]$RequestFile,
     [Parameter(Mandatory = $true)]
@@ -16,6 +16,7 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 Import-Module (Join-Path $PSScriptRoot 'PCHealth.Common.psm1')
+Import-Module (Join-Path $PSScriptRoot 'PCHealth.Collect.psm1')
 Import-Module (Join-Path $PSScriptRoot 'PCHealth.Actions.psm1')
 
 $envelope = $null
@@ -47,6 +48,16 @@ try {
         }
         'schedule-status' { $data = Get-WeeklyReminderStatus $DataDir $ProjectRoot }
         'reminder-snooze' { $data = Set-ReminderSnooze $DataDir }
+        'refresh-startup' {
+            $st = Get-StartupData $DataDir
+            $latestPath = Join-Path $DataDir 'latest.json'
+            $latest = Read-JsonFile -Path $latestPath -Default $null
+            if ($latest -and $latest.PSObject.Properties['startup']) {
+                $latest.startup = $st
+                Write-JsonFile -Path $latestPath -Data $latest -Depth 30
+            }
+            $data = $st
+        }
         'open-tool' {
             $tool = [string]$req.tool
             if (-not $tool) { throw '缺少 tool 参数' }
