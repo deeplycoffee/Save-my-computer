@@ -5,7 +5,11 @@ Import-Module (Join-Path $PSScriptRoot 'PCHealth.Common.psm1')
 
 function Get-ExecutablePathFromCommand([string]$Command) {
     if ([string]::IsNullOrWhiteSpace($Command)) { return '' }
-    $s = [Environment]::ExpandEnvironmentVariables($Command.Trim())
+    $s = [Environment]::ExpandEnvironmentVariables($Command.Trim().Trim("'"))
+    # 部分系统服务使用内核风格路径 \SystemRoot\System32\...，统一映射到 %WINDIR% 以正确识别为系统二进制
+    if ($s.StartsWith('\SystemRoot\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $s = $env:WINDIR + $s.Substring(11)
+    }
     if ($s.StartsWith('"')) {
         $end = $s.IndexOf('"', 1)
         if ($end -gt 1) { return $s.Substring(1, $end - 1) }
@@ -59,15 +63,24 @@ function Get-StartupApprovedInfo([string]$Location, [string]$Name, [string]$Comm
         $candidates = @($base + '\StartupFolder')
         $defaultPath = ($base + '\StartupFolder')
     }
+    $nameCandidates = @($Name)
+    if ($loc -notlike 'HK*') {
+        # 启动文件夹的 StartupApproved 值名通常是快捷方式完整文件名（如 xxx.lnk），与任务管理器保持一致
+        $leaf = Split-Path -Leaf $Name
+        $baseNoExt = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+        $nameCandidates = @($leaf, ($baseNoExt + '.lnk'), $baseNoExt) | Select-Object -Unique
+    }
     foreach ($cp in $candidates) {
         try {
             if (Test-Path -LiteralPath $cp) {
                 $item = Get-Item -LiteralPath $cp
-                if ($item.GetValueNames() -contains $Name) {
-                    $bytes = [byte[]]$item.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $allNames = $item.GetValueNames()
+                $hit = $nameCandidates | Where-Object { $allNames -contains $_ } | Select-Object -First 1
+                if ($hit) {
+                    $bytes = [byte[]]$item.GetValue([string]$hit, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
                     if ($bytes -and $bytes.Length -gt 0) {
                         $enabled = ($bytes[0] -eq 2 -or $bytes[0] -eq 6)
-                        return [pscustomobject]@{ Found=$true; Enabled=$enabled; EnabledKnown=$true; Path=$cp; ValueName=$Name; Bytes=$bytes; DefaultPath=$defaultPath }
+                        return [pscustomobject]@{ Found=$true; Enabled=$enabled; EnabledKnown=$true; Path=$cp; ValueName=[string]$hit; Bytes=$bytes; DefaultPath=$defaultPath }
                     }
                 }
             }
@@ -90,10 +103,15 @@ function Get-StartupData([string]$DataDir) {
         $enabled = $appr.Enabled
         $meta = Get-StartupRecommendation $name $cmd $isSystemPath
         $id = Get-ShortHash "$loc|$name"
+        $curSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+        $needsAdmin = ($loc.StartsWith('HKLM\', [System.StringComparison]::OrdinalIgnoreCase))
+        if ($loc -like 'HKU\S-1-5-*' -and $loc -notlike "HKU\$curSid\SOFTWARE\Microsoft\Windows\CurrentVersion\Run*") { $needsAdmin = $true }
+        if ($isFolder -and $cmd.StartsWith($env:ProgramData, [System.StringComparison]::OrdinalIgnoreCase)) { $needsAdmin = $true }
         [void]$items.Add([pscustomobject]@{
             id = $id; name = $name; command = $cmd; location = $loc; user = [string]$s.User
             registryPath = $(if ($loc -like 'HK*') { Convert-HivePath $loc } else { $null })
-            valueName = $name; isFolderItem = $isFolder; enabled = $enabled
+            valueName = $appr.ValueName; isFolderItem = $isFolder; enabled = $enabled
+            requiresAdmin = $needsAdmin
             enabledKnown = $appr.EnabledKnown; approvedPath = $appr.Path
             impact = $meta.Impact; recommendation = $meta.Recommendation
             recommendedDisable = $meta.RecommendedDisable; reason = $meta.Reason
@@ -108,7 +126,7 @@ function Get-StartupData([string]$DataDir) {
         [void]$items.Add([pscustomobject]@{
             id = $q.id; name = $q.name; command = $q.originalPath; location = '已隔离的启动文件夹项'
             user = $env:USERNAME; registryPath = $null; valueName = $q.name; isFolderItem = $true
-            enabled = $false; enabledKnown = $true; approvedPath = $null
+            enabled = $false; enabledKnown = $true; approvedPath = $null; requiresAdmin = $false
             impact = 'medium'; recommendation = 'optional'; recommendedDisable = $false
             reason = '此前通过维护中心从启动文件夹移出，可随时恢复'
             isSystemPath = $false; quarantined = $true
@@ -432,7 +450,8 @@ function Get-GpuData {
     }))
 }
 
-function Get-CacheCandidates {
+function Get-CacheDefinitions {
+    # 快速定义与实时受阻状态（不遍历文件夹统计体积，约几十毫秒；供预览刷新状态和执行阶段上下文使用）
     $runningNames = @{}
     foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $runningNames[$p.ProcessName.ToLowerInvariant()] = $true }
     $defs = New-Object System.Collections.ArrayList
@@ -504,31 +523,46 @@ function Get-CacheCandidates {
 
     $result = New-Object System.Collections.ArrayList
     foreach ($d in $defs) {
-        $totalSize = [int64]0; $reclaim = [int64]0; $count = 0; $est = $false; $existingPaths = @()
+        $rbSize = [int64]0; $rbCount = 0
         if ($d.PSObject.Properties['virtualSizeBytes']) {
-            $totalSize = [int64]$d.virtualSizeBytes; $reclaim = $totalSize; $count = [int]$d.virtualCount
-            $existingPaths = @('Shell:RecycleBinFolder')
-        } else {
-            foreach ($p in $d.paths) {
-                if (Test-Path -LiteralPath $p) {
-                    $existingPaths += $p
-                    $perBudget = [math]::Max(250, [int](700 / [math]::Max(1, @($d.paths).Count))); $u = Get-CacheCleanupPreview -Path $p -MinAgeHours ([int]$d.minAgeHours) -BudgetMs $perBudget
-                    $totalSize += $u.SizeBytes; $reclaim += $u.ReclaimableBytes; $count += $u.FileCount
-                    if ($u.Estimated) { $est = $true }
-                }
-            }
+            $rbSize = [int64]$d.virtualSizeBytes; $rbCount = [int]$d.virtualCount
         }
         $blockedBy = @(@($d.blockProcesses) | Where-Object { $_ -and $runningNames.ContainsKey($_.ToLowerInvariant()) })
         $blockReason = ''
         if ($blockedBy.Count -gt 0) { $blockReason = "请先关闭以下程序再清理：$($blockedBy -join ', ')" }
         if (-not $d.cleanable) { $blockReason = $d.impactNote }
         [void]$result.Add([pscustomobject]@{
-            id = $d.id; group = $d.group; name = $d.name; paths = @($existingPaths)
-            sizeBytes = $totalSize; reclaimableBytes = $reclaim; fileCount = $count; estimated = $est
+            id = $d.id; group = $d.group; name = $d.name; paths = @($d.paths)
+            sizeBytes = [int64]$rbSize; reclaimableBytes = [int64]$rbSize; fileCount = [int]$rbCount; estimated = $false
             minAgeHours = [int]$d.minAgeHours; safety = $d.safety; cleanable = [bool]$d.cleanable
-            method = $d.method; blockProcesses = @($d.blockProcesses); blocked = [bool](-not $d.cleanable -or $blockedBy.Count -gt 0)
+            method = $d.method; exe = $(if ($d.PSObject.Properties['exe']) { $d.exe } else { '' })
+            nativeArgs = $(if ($d.PSObject.Properties['nativeArgs']) { @($d.nativeArgs) } else { @() })
+            blockProcesses = @($d.blockProcesses); blocked = [bool](-not $d.cleanable -or $blockedBy.Count -gt 0)
             blockReason = $blockReason; description = $d.description; impactNote = $d.impactNote
         })
+    }
+    return @($result)
+}
+
+function Get-CacheCandidates {
+    $defs = @(Get-CacheDefinitions)
+    $result = New-Object System.Collections.ArrayList
+    foreach ($d in $defs) {
+        $totalSize = [int64]0; $reclaim = [int64]0; $count = 0; $est = $false
+        if ($d.method -eq 'recyclebin') {
+            $totalSize = [int64]$d.sizeBytes; $reclaim = $totalSize; $count = [int]$d.fileCount
+        } else {
+            foreach ($p in @($d.paths)) {
+                if (Test-Path -LiteralPath $p) {
+                    $perBudget = [math]::Max(250, [int](700 / [math]::Max(1, @($d.paths).Count))); $u = Get-CacheCleanupPreview -Path $p -MinAgeHours ([int]$d.minAgeHours) -BudgetMs $perBudget
+                    $totalSize += $u.SizeBytes; $reclaim += $u.ReclaimableBytes; $count += $u.FileCount
+                    if ($u.Estimated) { $est = $true }
+                }
+            }
+        }
+        $o = $d | ConvertTo-Json -Depth 6 -Compress | ConvertFrom-Json
+        $o.sizeBytes = $totalSize; $o.reclaimableBytes = $reclaim; $o.fileCount = $count; $o.estimated = $est
+        [void]$result.Add($o)
     }
     return @($result)
 }
@@ -587,12 +621,17 @@ function Get-DownloadsOldLargeFiles {
     return [pscustomobject]@{ folder=$downloads; items=$list }
 }
 
+function Get-DefaultProjectRoots {
+    $defaults = @('C:\code', (Join-Path $env:USERPROFILE 'code'), (Join-Path $env:USERPROFILE 'source\repos'), (Join-Path $env:USERPROFILE 'Projects')) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -ErrorAction SilentlyContinue) }
+    return @($defaults)
+}
+
 function Get-StorageData([string]$DataDir) {
     $settings = Read-JsonFile -Path (Join-Path $DataDir 'settings.json') -Default $null
-    $roots = @('C:\code')
+    $roots = @(Get-DefaultProjectRoots)
     $staleDays = 90
     if ($settings) {
-        if ($settings.projectRoots) { $roots = @($settings.projectRoots | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
+        if ($null -ne $settings.PSObject.Properties['projectRoots'] -and $null -ne $settings.projectRoots) { $roots = @($settings.projectRoots | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
         if ($settings.staleNodeModulesDays) { $staleDays = [int]$settings.staleNodeModulesDays }
     }
     $caches = @(Get-CacheCandidates)
@@ -1097,5 +1136,5 @@ function Invoke-HealthScan {
 
 Export-ModuleMember -Function @(
     'Invoke-HealthScan', 'Export-StandaloneHtml', 'Get-ExecutablePathFromCommand',
-    'Get-StartupData', 'Get-ServiceData', 'Get-TaskData', 'Get-CacheCandidates', 'Get-StartupApprovedInfo'
+    'Get-StartupData', 'Get-ServiceData', 'Get-TaskData', 'Get-CacheCandidates', 'Get-CacheDefinitions', 'Get-StartupApprovedInfo', 'Get-DefaultProjectRoots'
 )

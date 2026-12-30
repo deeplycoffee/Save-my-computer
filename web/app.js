@@ -19,7 +19,7 @@
     tab: 'overview',
     snapshot: STATIC || null,
     catalog: { settings: [], schedule: null, bundles: [], audit: [], isAdmin: false },
-    settings: { idleTimeoutMinutes: 10, projectRoots: ['C:\\code'], staleNodeModulesDays: 90, scheduleDay: 'Sunday', scheduleTime: '20:00' },
+    settings: { idleTimeoutMinutes: 10, projectRoots: [], staleNodeModulesDays: 90, scheduleDay: 'Sunday', scheduleTime: '20:00' },
     selected: new Map(),
     highlightKeys: new Set(),
     startupSearch: '', startupFilter: 'all',
@@ -161,7 +161,7 @@
     const map = [
       ['cleanup|', '缓存清理'], ['nodemodules|', 'node_modules'], ['startup.', '自启'],
       ['service.', '服务'], ['task.', '计划任务'], ['setting.', '系统设置'], ['system.', '深度维护'],
-      ['appx.', '应用卸载'], ['process.', '关闭进程']
+      ['appx.', '应用卸载'], ['process.', '关闭进程'], ['schedule.', '提醒设置']
     ];
     map.forEach(([p, label]) => {
       const c = selectedCountByPrefix(p);
@@ -408,7 +408,7 @@
       '<div class="card"><div class="toolbar">' +
         '<input id="serviceSearch" class="input search-input" placeholder="搜索服务名、显示名或路径…" value="' + esc(state.serviceSearch) + '">' +
         '<select id="serviceFilter" class="input">' +
-          [['auto', '自动启动'], ['manual', '手动启动'], ['all', '全部第三方服务']].map(([v, l]) => '<option value="' + v + '" ' + (state.serviceFilter === v ? 'selected' : '') + '>' + l + '</option>').join('') +
+          [['auto', '自动启动'], ['manual', '手动 / 已禁用'], ['all', '全部第三方服务']].map(([v, l]) => '<option value="' + v + '" ' + (state.serviceFilter === v ? 'selected' : '') + '>' + l + '</option>').join('') +
         '</select></div><div id="servicesWrap">' + renderServicesHtml() + '</div></div>' +
 
       '<div class="section-title">非系统路径计划任务 <span class="muted small">已过滤 Windows 系统任务和 SoftLanding 系统组件</span></div>' +
@@ -459,7 +459,7 @@
   function renderServicesHtml() {
     const items = arr(state.snapshot.services.items).filter(sv => {
       if (state.serviceFilter === 'auto' && sv.startMode !== 'Auto') return false;
-      if (state.serviceFilter === 'manual' && sv.startMode !== 'Manual') return false;
+      if (state.serviceFilter === 'manual' && sv.startMode !== 'Manual' && sv.startMode !== 'Disabled') return false;
       return matchesSearch(sv.name + ' ' + sv.displayName + ' ' + sv.pathName + ' ' + sv.reason, state.serviceSearch);
     });
     const rows = items.map(sv => {
@@ -892,6 +892,10 @@
         '<td class="small">' + (it.freedBytes ? fmtBytes(it.freedBytes) + '<br>' : '') + esc(it.message) + '</td></tr>').join('');
       const rpHtml = r.restorePoint && r.restorePoint.requested
         ? '<div class="alert-box info small">系统还原点结果：' + esc(r.restorePoint.message || r.restorePoint.status) + '</div>' : '';
+      clearSelection();
+      state.highlightKeys.clear();
+      // 先刷新启动项与备份目录再弹出结果页，确保用户点「查看备份与恢复」时看到的是刚生成的可恢复批次（而不是旧缓存）
+      await refreshAfterMaintenance();
       state.modalBusy = false;
       closeModal(true);
       showInfoModal('维护执行结果（计划已完成并封存，不会重复执行）',
@@ -901,14 +905,11 @@
         '<button class="btn" data-action="result-go-maintenance">查看备份与恢复</button>' +
         '<button class="btn btn-primary" data-action="result-rescan">立即重新体检</button>' +
         '<button class="btn btn-ghost" data-action="modal-close-force">完成并关闭</button>');
-      clearSelection();
-      state.highlightKeys.clear();
-      await refreshAfterMaintenance();
     } catch (err) {
+      await refreshAfterMaintenance();
       state.modalBusy = false;
       closeModal(true);
       showInfoModal('本次维护未全部完成', '<div class="alert-box crit">' + esc(err.message) + '</div><p class="small muted">已执行成功的项目不会自动回滚；列表已按系统真实状态重新核对。如需撤销可在“维护与恢复”页恢复备份。</p>');
-      await refreshAfterMaintenance();
     }
   }
 

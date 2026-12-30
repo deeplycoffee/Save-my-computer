@@ -229,5 +229,197 @@ def body_text(body):
     return json.dumps(body, ensure_ascii=False) if not isinstance(body, (bytes, str)) else str(body)[:300]
 
 
+def load_app_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pcm_app", str(APP))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class InProcessApiTest(unittest.TestCase):
+    """在进程内启动 handler 并 mock 外部调用，测试所有白名单与边界分支，不弹任何系统窗口。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = load_app_module()
+        cls.tmp = tempfile.TemporaryDirectory(prefix="pcm-inproc-test-")
+        cls.data_dir = Path(cls.tmp.name)
+        (cls.data_dir / "report.html").write_text("<html>report</html>", encoding="utf-8")
+        cls.token = "test-token-" + "a" * 32
+        # 先拿一个空闲端口再让 server 绑定它，保证 Host 校验匹配真实端口
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        cls.port = probe.getsockname()[1]
+        probe.close()
+        cls.state = cls.app.AppState(cls.data_dir, cls.token, cls.port)
+        cls.httpd = cls.app.LocalHTTPServer(("127.0.0.1", cls.port), cls.app.BaseHTTPRequestHandler)
+        cls.httpd.RequestHandlerClass = cls.app.make_handler(cls.state)
+        import threading
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=5)
+        cls.tmp.cleanup()
+
+    def req(self, method: str, path: str, body=None, headers=None):
+        h = {"Host": f"127.0.0.1:{self.port}", "X-MC-Token": self.token}
+        if headers:
+            h.update(headers)
+        payload = None
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            h["Content-Type"] = "application/json"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request(method, path, body=payload, headers=h)
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                data = json.loads(raw.decode("utf-8")) if raw else None
+            except json.JSONDecodeError:
+                data = raw
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def test_ping_fields_and_inflight_watchdog_protection(self):
+        code, body = self.req("GET", "/api/ping")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["projectRoot"], str(self.app.PROJECT_ROOT))
+        self.assertIn("isAdmin", body)
+        self.assertIsInstance(body["pid"], int)
+
+        # 模拟长任务正在请求中：即使空闲时间远超阈值，也绝不能触发空闲退出
+        self.state.idle_timeout_seconds = 1
+        self.state.last_activity -= 100
+        self.assertTrue(self.state.should_idle_shutdown())
+        self.state.begin_request()
+        try:
+            self.assertFalse(self.state.should_idle_shutdown(), "有请求正在执行时看门狗不得杀后台")
+        finally:
+            self.state.end_request()
+        self.assertFalse(self.state.should_idle_shutdown(), "请求刚结束会刷新活动时间，不应立刻退出")
+        self.state.last_activity -= 100
+        self.assertTrue(self.state.should_idle_shutdown(), "请求结束且再次空闲超时后才允许退出")
+
+    def test_open_path_all_whitelist_targets_and_rejections(self):
+        from unittest import mock
+        opened = []
+        with mock.patch.object(self.app.os, "startfile", side_effect=lambda p: opened.append(str(p))):
+            for target in ("data", "reports", "backups", "project", "snapshots", "report"):
+                code, body = self.req("POST", "/api/open-path", body={"target": target})
+                self.assertEqual(code, 200, f"{target}: {body}")
+            self.assertEqual(len(opened), 6)
+            # 非法目标 / 路径穿越 / 任意路径一律拒绝，且不得调用 startfile
+            before = list(opened)
+            for bad in ("..\\..\\Windows", "C:\\Windows", "REPORT", "", "explorer"):
+                code, _ = self.req("POST", "/api/open-path", body={"target": bad})
+                self.assertEqual(code, 400, bad)
+            self.assertEqual(opened, before)
+        # report 不存在时返回中文 400 而不是崩溃
+        rp = self.data_dir / "report.html"
+        saved = rp.read_bytes()
+        rp.unlink()
+        try:
+            with mock.patch.object(self.app.os, "startfile") as m_start:
+                code, body = self.req("POST", "/api/open-path", body={"target": "report"})
+                self.assertEqual(code, 400)
+                self.assertIn("体检", body["error"])
+                m_start.assert_not_called()
+        finally:
+            rp.write_bytes(saved)
+
+    def test_open_tool_whitelist_and_worker_bridge(self):
+        from unittest import mock
+        with mock.patch.object(self.app, "call_worker", return_value={"ok": True, "tool": "services"}) as m_worker:
+            for tool in ("services", "taskmgr", "devmgmt", "windowsUpdate"):
+                code, body = self.req("POST", "/api/open-tool", body={"tool": tool})
+                self.assertEqual(code, 200, f"{tool}: {body}")
+            # 不符合标识格式的由 Python 直接 400；符合格式但不在 PS 白名单的由 worker 拒绝（返回 ValueError -> 400）
+            for bad in ("cmd.exe", "services.msc;calc", "a" * 30, "sfc /scannow", ""):
+                code, _ = self.req("POST", "/api/open-tool", body={"tool": bad})
+                self.assertEqual(code, 400, bad)
+            self.assertEqual(m_worker.call_count, 4)
+
+    def test_reminder_snooze_and_startup_refresh_and_reuse_rules(self):
+        from unittest import mock
+        with mock.patch.object(self.app, "call_worker", side_effect=lambda cmd, dd, payload=None, timeout=30: {"cmd": cmd}) as m_w:
+            code, b1 = self.req("POST", "/api/reminder/snooze", body={})
+            self.assertEqual(code, 200)
+            self.assertEqual(b1["result"]["cmd"], "reminder-snooze")
+            code, b2 = self.req("POST", "/api/startup/refresh", body={})
+            self.assertEqual(code, 200)
+            self.assertEqual(b2["startup"]["cmd"], "refresh-startup")
+            self.assertEqual(m_w.call_count, 2)
+
+    def test_settings_project_roots_security_and_limits(self):
+        home = os.environ.get("USERPROFILE", r"C:\Users\Public")
+        for bad_root in (["C:\\"], ["c:\\"], [home], ["C:\\Windows"], "D:\\Projects", [123], [Path.home().drive + "\\"]):
+            code, body = self.req("POST", "/api/settings", body={"projectRoots": bad_root})
+            self.assertEqual(code, 400, f"应拒绝 {bad_root}: {body}")
+
+        # 空数组（关闭 node_modules 扫描）、含中文与空格的子目录、非 C 盘路径均合法
+        code, body = self.req("POST", "/api/settings", body={"projectRoots": []})
+        self.assertEqual(code, 200, body_text(body))
+        self.assertEqual(body["settings"]["projectRoots"], [])
+        valid_sub = r"D:\Projects\我的 项目"
+        code, body = self.req("POST", "/api/settings", body={"projectRoots": [valid_sub]})
+        self.assertEqual(code, 200, body_text(body))
+        self.assertEqual(body["settings"]["projectRoots"], [os.path.normpath(valid_sub)])
+
+        # 超过 10 个根目录拒绝；布尔值不能当作整数分钟/天数
+        code, _ = self.req("POST", "/api/settings", body={"projectRoots": [rf"D:\Projects\{i}" for i in range(11)]})
+        self.assertEqual(code, 400)
+        for bad_int in (True, False, "abc", "5.5", 2, 999):
+            code, _ = self.req("POST", "/api/settings", body={"idleTimeoutMinutes": bad_int})
+            self.assertEqual(code, 400, f"idleTimeoutMinutes={bad_int} 应拒绝")
+
+    def test_try_reuse_running_respects_project_root_and_admin(self):
+        from unittest import mock
+        sess_dir = Path(self.tmp.name) / "reuse-check"
+        sess_dir.mkdir(exist_ok=True)
+        (sess_dir / "server-session.json").write_text(
+            json.dumps({"port": 19999, "token": "tok"}), encoding="utf-8"
+        )
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        cases = [
+            ({"service": "save-my-computer", "projectRoot": str(self.app.PROJECT_ROOT), "isAdmin": True}, False, True),
+            ({"service": "save-my-computer", "projectRoot": str(self.app.PROJECT_ROOT), "isAdmin": True}, True, True),
+            ({"service": "save-my-computer", "projectRoot": str(self.app.PROJECT_ROOT), "isAdmin": False}, True, False),
+            ({"service": "save-my-computer", "projectRoot": r"D:\Another\Copy", "isAdmin": True}, False, False),
+            ({"service": "other-service", "projectRoot": str(self.app.PROJECT_ROOT)}, False, False),
+        ]
+        for payload, require_admin, expected in cases:
+            with mock.patch.object(self.app.urllib.request, "urlopen", return_value=FakeResp(payload)):
+                got = self.app.try_reuse_running(sess_dir, no_open=True, require_admin=require_admin)
+            self.assertEqual(got, expected, f"{payload} require_admin={require_admin}")
+
+    def test_local_server_rejects_double_bind_on_same_port(self):
+        from http.server import BaseHTTPRequestHandler
+        srv = self.app.LocalHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        try:
+            port = srv.server_address[1]
+            with self.assertRaises(OSError, msg="Windows 下不应允许两个进程抢占同一端口"):
+                s2 = self.app.LocalHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+                s2.server_close()
+        finally:
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hmac
 import json
 import os
@@ -47,6 +48,39 @@ def default_data_dir() -> Path:
     return Path(local) / "PCCheckLocal"
 
 
+def is_windows_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def default_project_roots() -> list[str]:
+    home = str(Path.home())
+    cands = [r"C:\code", home + r"\code", home + r"\source\repos", home + r"\Projects"]
+    return [c for c in cands if os.path.isdir(c)]
+
+
+PROTECTED_SCAN_ROOTS = {
+    os.path.normcase(os.path.normpath(p))
+    for p in (
+        os.environ.get("WINDIR", r"C:\Windows"),
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32"),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("APPDATA", ""),
+        os.environ.get("ProgramData", ""),
+    )
+    if p
+}
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    # Windows 下 SO_REUSEADDR 允许两个进程抢占同一端口，关闭它以便端口冲突时正确顺延到下一个端口
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 class AppState:
     def __init__(self, data_dir: Path, token: str, port: int):
         self.data_dir = data_dir
@@ -54,8 +88,11 @@ class AppState:
         self.port = port
         self.lock = threading.Lock()
         self.scan_lock = threading.Lock()
+        self.catalog_lock = threading.Lock()
         self.last_activity = time.monotonic()
         self.started_at = time.time()
+        self.inflight = 0
+        self.is_admin = is_windows_admin()
         self.idle_timeout_seconds = int(self.get_settings().get("idleTimeoutMinutes", 10)) * 60
         self.catalog_cache = None
         self.catalog_cache_at = 0.0
@@ -65,10 +102,26 @@ class AppState:
         custom = read_json(self.data_dir / "settings.json")
         if isinstance(custom, dict):
             s.update(custom)
+        if s.get("projectRoots") is None:
+            s["projectRoots"] = default_project_roots()
         return s
 
     def touch(self):
         self.last_activity = time.monotonic()
+
+    def begin_request(self):
+        with self.lock:
+            self.inflight += 1
+            self.last_activity = time.monotonic()
+
+    def end_request(self):
+        with self.lock:
+            self.inflight = max(0, self.inflight - 1)
+            self.last_activity = time.monotonic()
+
+    def should_idle_shutdown(self) -> bool:
+        # 长耗时维护（如 DISM/SFC 可能跑十几分钟）期间绝不能触发空闲看门狗退出
+        return self.inflight == 0 and (time.monotonic() - self.last_activity) > self.idle_timeout_seconds
 
     def invalidate_catalog(self):
         self.catalog_cache = None
@@ -77,10 +130,13 @@ class AppState:
     def get_catalog(self, refresh: bool = False):
         if not refresh and self.catalog_cache is not None and (time.time() - self.catalog_cache_at) < 10:
             return self.catalog_cache
-        cat = call_worker("catalog", self.data_dir, timeout=90)
-        self.catalog_cache = cat
-        self.catalog_cache_at = time.time()
-        return cat
+        with self.catalog_lock:
+            if not refresh and self.catalog_cache is not None and (time.time() - self.catalog_cache_at) < 10:
+                return self.catalog_cache
+            cat = call_worker("catalog", self.data_dir, timeout=90)
+            self.catalog_cache = cat
+            self.catalog_cache_at = time.time()
+            return cat
 
 
 def make_handler(state: AppState):
@@ -155,9 +211,23 @@ def make_handler(state: AppState):
             return True
 
         def do_GET(self):
+            state.begin_request()
+            try:
+                self._handle_get()
+            finally:
+                state.end_request()
+
+        def do_POST(self):
+            state.begin_request()
+            try:
+                self._handle_post()
+            finally:
+                state.end_request()
+
+        def _handle_get(self):
             clean_path = self.path.split("?", 1)[0]
             if clean_path == "/api/ping":
-                self._send_json(200, {"ok": True, "service": "save-my-computer"}, touch=False)
+                self._send_json(200, {"ok": True, "service": "save-my-computer", "pid": os.getpid(), "isAdmin": state.is_admin, "projectRoot": str(PROJECT_ROOT)}, touch=False)
                 return
             if clean_path.startswith("/api/"):
                 if not self._authed():
@@ -206,7 +276,7 @@ def make_handler(state: AppState):
             self.wfile.write(data)
             state.touch()
 
-        def do_POST(self):
+        def _handle_post(self):
             clean_path = self.path.split("?", 1)[0]
             if not clean_path.startswith("/api/"):
                 self._send_error_json(404, "未知路径")
@@ -337,26 +407,43 @@ def make_handler(state: AppState):
                 if clean_path == "/api/settings":
                     current = state.get_settings()
                     if "idleTimeoutMinutes" in body:
-                        val = int(body["idleTimeoutMinutes"])
-                        if not (5 <= val <= 120):
+                        try:
+                            val = int(body["idleTimeoutMinutes"])
+                        except (TypeError, ValueError):
+                            raise ValueError("面板空闲自动退出时间必须是整数（5~120）")
+                        if isinstance(body["idleTimeoutMinutes"], bool) or not (5 <= val <= 120):
                             raise ValueError("面板空闲自动退出时间需在 5~120 分钟之间")
                         current["idleTimeoutMinutes"] = val
                         state.idle_timeout_seconds = val * 60
                     if "staleNodeModulesDays" in body:
-                        val = int(body["staleNodeModulesDays"])
-                        if not (30 <= val <= 730):
+                        try:
+                            val = int(body["staleNodeModulesDays"])
+                        except (TypeError, ValueError):
+                            raise ValueError("node_modules 闲置天数阈值必须是整数（30~730）")
+                        if isinstance(body["staleNodeModulesDays"], bool) or not (30 <= val <= 730):
                             raise ValueError("node_modules 闲置天数阈值需在 30~730 天之间")
                         current["staleNodeModulesDays"] = val
                     if "projectRoots" in body:
                         roots = body["projectRoots"]
                         if not isinstance(roots, list) or len(roots) > 10:
-                            raise ValueError("项目根目录最多 10 个")
+                            raise ValueError("项目根目录最多 10 个，且必须是数组")
                         clean_roots = []
                         for r in roots:
-                            r = str(r).strip()
-                            if r and re.fullmatch(r"[A-Za-z]:\\[^*?\"<>|]*", r):
-                                clean_roots.append(r)
-                        current["projectRoots"] = clean_roots or DEFAULT_CONFIG["projectRoots"]
+                            if not isinstance(r, str):
+                                raise ValueError("项目根目录每一项都必须是路径字符串")
+                            r = r.strip()
+                            if not r:
+                                continue
+                            if not re.fullmatch(r"[A-Za-z]:\\[^*?\"<>|\x00-\x1f]*", r):
+                                raise ValueError(f"项目根目录格式不正确（需为 D:\\\\Projects 形式的本地绝对路径）：{r}")
+                            norm = os.path.normcase(os.path.normpath(r))
+                            # 禁止把盘符根目录（如 C:\）、系统目录或个人目录本身设为依赖扫描根，避免大范围遍历与误伤
+                            is_drive_root = (norm.rstrip("\\")[-1:] == ":") or not os.path.splitdrive(norm)[1].strip("\\/")
+                            if is_drive_root or norm.rstrip("\\") in PROTECTED_SCAN_ROOTS:
+                                raise ValueError(f"不允许将整个磁盘根目录或系统/个人核心目录设为扫描根：{r}（请指定具体的项目子目录）")
+                            clean_roots.append(os.path.normpath(r))
+                        # 允许空数组 []：明确表示不扫描闲置 node_modules
+                        current["projectRoots"] = clean_roots
                     tmp = state.data_dir / f"settings-{uuid.uuid4().hex}.tmp"
                     tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
                     tmp.replace(state.data_dir / "settings.json")
@@ -390,7 +477,7 @@ def state_httpd_shutdown():
             pass
 
 
-def try_reuse_running(data_dir: Path, no_open: bool) -> bool:
+def try_reuse_running(data_dir: Path, no_open: bool, require_admin: bool = False) -> bool:
     sess_path = data_dir / "server-session.json"
     sess = read_json(sess_path)
     if not isinstance(sess, dict):
@@ -403,7 +490,10 @@ def try_reuse_running(data_dir: Path, no_open: bool) -> bool:
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/ping")
         with urllib.request.urlopen(req, timeout=1.2) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        if body.get("service") == "save-my-computer":
+        # 只复用「同一份代码目录」且满足当前管理员要求的面板，避免开了普通面板后再点管理员版却复用了普通后台
+        same_root = os.path.normcase(str(body.get("projectRoot") or "")) == os.path.normcase(str(PROJECT_ROOT))
+        admin_ok = (body.get("isAdmin") is True) if require_admin else True
+        if body.get("service") == "save-my-computer" and same_root and admin_ok:
             if not no_open:
                 webbrowser.open(f"http://127.0.0.1:{port}/?token={token}")
             print(f"维护中心面板已在运行：http://127.0.0.1:{port} （本窗口可直接关闭）")
@@ -419,6 +509,7 @@ def main():
     parser.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     parser.add_argument("--port", type=int, default=0, help="指定监听端口（默认自动选择 18765~18784）")
     parser.add_argument("--data-dir", default=str(default_data_dir()), help="数据目录")
+    parser.add_argument("--require-admin", action="store_true", help="要求复用已有面板时对方同样具备管理员权限")
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir).resolve()
@@ -426,7 +517,7 @@ def main():
     for sub in ("plans", "backups", "logs", "reports", "snapshots"):
         (data_dir / sub).mkdir(parents=True, exist_ok=True)
 
-    if try_reuse_running(data_dir, args.no_open):
+    if try_reuse_running(data_dir, args.no_open, require_admin=args.require_admin):
         return
 
     token = secrets.token_urlsafe(32)
@@ -436,12 +527,12 @@ def main():
     candidates = [args.port] if args.port else list(range(int(p_low), int(p_high) + 1))
     for port in candidates:
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+            httpd = LocalHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
             break
         except OSError:
             continue
     if httpd is None:
-        print("无法绑定本地端口（18765~18784 均被占用），请先关闭旧面板进程。")
+        print("无法绑定本地端口（18765~18784 均被占用），请先关闭旧面板进程或指定 --port。")
         raise SystemExit(2)
 
     # 重新构造带真实 port 的 handler（Host 校验依赖真实端口）
@@ -458,6 +549,7 @@ def main():
         "token": token,
         "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
         "projectRoot": str(PROJECT_ROOT),
+        "isAdmin": state.is_admin,
     }
     session_file.write_text(json.dumps(sess, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -478,7 +570,7 @@ def main():
     def watchdog():
         while not stop_flag.is_set():
             stop_flag.wait(5)
-            if time.monotonic() - state.last_activity > state.idle_timeout_seconds:
+            if state.should_idle_shutdown():
                 print("面板长时间无活动，自动安全退出。")
                 httpd.shutdown()
                 break

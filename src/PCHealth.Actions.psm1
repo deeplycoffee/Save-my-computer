@@ -284,26 +284,28 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches, [string[
     $needService = ($null -eq $Sections -or ($Sections -contains 'service'))
     $needTask = ($null -eq $Sections -or ($Sections -contains 'task'))
     $needCleanup = ($null -eq $Sections -or ($Sections -contains 'cleanup'))
-    $needSetting = ($null -eq $Sections -or ($Sections -contains 'setting'))
+    $needSetting = ($null -eq $Sections -or ($Sections -contains 'setting') -or ($Sections -contains 'system'))
 
     if ($needStartup) {
     $st = if ($FreshCaches -or -not $latest -or -not $latest.startup) { Get-StartupData $DataDir } else { $latest.startup }
     foreach ($s in @($st.items)) {
+        $saAdmin = ($null -ne $s.PSObject.Properties['requiresAdmin'] -and [bool]$s.requiresAdmin)
         $common = @{
             category = '开机自启动'; effectType = 'state'; expectedBytes = [int64]0
-            risk = 'low'; reversible = $true; requiresAdmin = $false; requiresReboot = $false
+            risk = 'low'; reversible = $true; requiresReboot = $false
             targetId = $s.id
         }
         [void]$catalog.Add([pscustomobject]($common + @{
-            kind = 'startup.disable'; id = $s.id; recommended = [bool]$s.recommendedDisable
+            kind = 'startup.disable'; id = $s.id; recommended = [bool]$s.recommendedDisable; requiresAdmin = $saAdmin
             title = "关闭自启动：$($s.name)"
             summary = $s.reason; enabled = [bool]$s.enabled; blockReason = $(if ($s.enabled) { '' } else { '当前已是禁用状态' })
             details = @("命令：$($s.command)", '通过 Windows 启动审批状态禁用（与任务管理器一致），不删除原命令；可在本页重新启用或恢复')
         }))
+        $canEnable = (-not $s.enabled -and ([bool]$s.quarantined -or [bool]$s.approvedPath))
         [void]$catalog.Add([pscustomobject]($common + @{
-            kind = 'startup.enable'; id = $s.id; recommended = $false
+            kind = 'startup.enable'; id = $s.id; recommended = $false; requiresAdmin = $saAdmin
             title = "恢复自启动：$($s.name)"; summary = '恢复该启动项为启用状态。'
-            enabled = (-not $s.enabled); blockReason = $(if (-not $s.enabled) { '' } else { '当前已是启用状态' })
+            enabled = $canEnable; blockReason = $(if ($s.enabled) { '当前已是启用状态' } elseif (-not $canEnable) { '缺少启动审批位置，无法自动恢复（请在任务管理器启动应用中开启）' } else { '' })
             details = @("命令：$($s.command)")
         }))
     }
@@ -322,13 +324,13 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches, [string[
                 effectType = 'state'; expectedBytes = 0; targetId = $sv.name
                 details = @("服务名：$($sv.name)  当前：$($sv.startMode) / $($sv.state)", '仅将启动类型改为 Manual（手动），不在当前会话强行停止正在运行的服务，重启后不再自动拉起', '需要管理员权限；修改前自动记录原启动类型')
             })
-        } elseif ($sv.startMode -eq 'Manual' -and $sv.safeToManual) {
+        } elseif (($sv.startMode -eq 'Manual' -or $sv.startMode -eq 'Disabled') -and $sv.safeToManual) {
             [void]$catalog.Add([pscustomobject]@{
                 kind = 'service.auto'; id = $sv.name; category = '第三方后台服务'
                 title = "服务恢复自动启动：$($sv.displayName)"; summary = '将第三方服务启动类型恢复为 Automatic。'
                 risk = 'low'; reversible = $true; requiresAdmin = $true; requiresReboot = $false
                 recommended = $false; enabled = $true; blockReason = ''; effectType = 'state'; expectedBytes = 0; targetId = $sv.name
-                details = @("服务名：$($sv.name)  当前：Manual")
+                details = @("服务名：$($sv.name)  当前：$($sv.startMode)")
             })
         }
     }
@@ -363,18 +365,26 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches, [string[
     }
 
     if ($needCleanup) {
-    # 预览阶段直接引用快照中的缓存体积与定义（执行阶段会再次实时扫描并校验锁定/路径），避免预览卡顿
-    $caches = if ($latest -and $latest.storage -and $latest.storage.caches) { @($latest.storage.caches) } else { @(Get-CacheCandidates) }
-    foreach ($c in $caches) {
+    # 体积取快照避免 12 秒目录遍历，但浏览器占用/手动项等「受阻状态」用毫秒级实时定义刷新，避免预览过期状态
+    $defsNow = @{}
+    foreach ($d in @(Get-CacheDefinitions)) { $defsNow[$d.id] = $d }
+    $snapSizes = @{}
+    if ($latest -and $latest.storage -and $latest.storage.caches) {
+        foreach ($sc in @($latest.storage.caches)) { $snapSizes[$sc.id] = $sc }
+    }
+    foreach ($cid in @($defsNow.Keys)) {
+        $c = $defsNow[$cid]
         if (-not $c.cleanable) { continue }
+        $expBytes = $(if ($snapSizes.ContainsKey($cid)) { [int64]$snapSizes[$cid].reclaimableBytes } else { [int64]0 })
+        $dispPaths = $(if ($c.method -eq 'recyclebin') { @('Shell:RecycleBinFolder') } else { @($c.paths) })
         [void]$catalog.Add([pscustomobject]@{
             kind = 'cleanup'; id = $c.id; category = "缓存清理 · $($c.group)"
             title = "清理：$($c.name)"; summary = $c.description
             risk = $(if ($c.safety -eq 'caution') { 'medium' } else { 'low' }); reversible = $false
             requiresAdmin = $false; requiresReboot = $false; recommended = $false
             enabled = (-not $c.blocked); blockReason = $c.blockReason
-            effectType = 'disk'; expectedBytes = [int64]$c.reclaimableBytes; targetId = $c.id
-            details = @($c.paths) + @("预计可释放（过滤锁定/新文件后）：约 $([math]::Round($c.reclaimableBytes/1MB,1)) MB", "影响说明：$($c.impactNote)")
+            effectType = 'disk'; expectedBytes = $expBytes; targetId = $c.id
+            details = @($dispPaths) + @("预计可释放（参考上次体检体积，实际以清理结果为准）：约 $([math]::Round($expBytes/1MB,1)) MB", "影响说明：$($c.impactNote)")
         })
     }
     }
@@ -410,6 +420,7 @@ function Get-MaintenanceCatalog([string]$DataDir, [switch]$FreshCaches, [string[
                 kind = 'process.close'; id = [string]$p.id; category = '卡顿急救（正常关闭窗口进程）'
                 title = "正常关闭窗口：$($p.processName) (PID $($p.pid))"; summary = "当前工作集约 $([math]::Round($p.workingSetMB)) MB。仅调用 CloseMainWindow() 发送正常关闭请求，绝不强杀进程。"
                 risk = 'medium'; reversible = $false; requiresAdmin = $false; requiresReboot = $false
+                processName = [string]$p.processName
                 recommended = $false; enabled = $true; blockReason = ''; effectType = 'memory'; expectedBytes = ([int64]$p.workingSetMB * 1MB); targetId = [string]$p.pid
                 details = @("窗口标题：$($p.windowTitle)", '重要：请务必先确认该软件内的工作已保存；若软件弹出保存确认框，请在对应软件窗口中处理')
             })
@@ -461,7 +472,7 @@ function Restore-RegistryRecords($Values) {
             $ptype = $v.type
             if ($ptype -eq 'Binary') { $val = [Convert]::FromBase64String([string]$v.value) }
             elseif ($ptype -eq 'DWord') { $val = [int]$v.value }
-            New-ItemProperty -LiteralPath $v.path -Name $v.name -PropertyType $ptype -Value $val -Force -Force | Out-Null
+            New-ItemProperty -LiteralPath $v.path -Name $v.name -PropertyType $ptype -Value $val -Force | Out-Null
         } else {
             if (Test-RegistryValueExists $v.path $v.name) { Remove-ItemProperty -LiteralPath $v.path -Name $v.name -Force }
         }
@@ -470,10 +481,10 @@ function Restore-RegistryRecords($Values) {
 
 function Get-ProjectMaintenanceSettings([string]$DataDir) {
     $s = Read-JsonFile -Path (Join-Path $DataDir 'settings.json') -Default $null
-    $roots = @('C:\code')
+    $roots = @(Get-DefaultProjectRoots)
     $days = 90
     if ($s) {
-        if ($s.projectRoots -and @($s.projectRoots).Count -gt 0) { $roots = @($s.projectRoots | ForEach-Object { [string]$_ }) }
+        if ($null -ne $s.PSObject.Properties['projectRoots'] -and $null -ne $s.projectRoots) { $roots = @($s.projectRoots | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
         if ($s.staleNodeModulesDays) { $days = [int]$s.staleNodeModulesDays }
     }
     return [pscustomobject]@{ projectRoots = $roots; staleNodeModulesDays = $days }
@@ -482,12 +493,14 @@ function Get-ProjectMaintenanceSettings([string]$DataDir) {
 function Invoke-NativeCacheClean($CacheDef) {
     $exeName = [string]$CacheDef.exe
     $args = @($CacheDef.nativeArgs)
-    $cmd = Get-Command $exeName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($exeName)) { return [pscustomobject]@{ ok=$false; message='缓存定义缺少 exe 字段'; freed=0 } }
+    $cmd = Get-Command $exeName -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\*' } | Select-Object -First 1
     if (-not $cmd -and $exeName -eq 'npm.cmd') { $cmd = Get-Command 'npm.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 }
     if (-not $cmd -and $exeName -eq 'pnpm.cmd') { $cmd = Get-Command 'pnpm.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 }
     if (-not $cmd -and $exeName -eq 'yarn.cmd') { $cmd = Get-Command 'yarn.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 }
     if (-not $cmd -and $exeName -eq 'python.exe') {
-        $py = Get-Command 'py.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+        # 优先使用 Python 启动器，避免点到 Microsoft Store 的 WindowsApps 占位桩
+        $py = Get-Command 'py.exe' -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\*' } | Select-Object -First 1
         if ($py) { $cmd = $py; $args = @('-3') + $args }
     }
     if (-not $cmd) { return [pscustomobject]@{ ok=$false; message="未找到命令 $exeName（请在已安装该工具的终端环境下运行维护中心）"; freed=0 } }
@@ -528,8 +541,11 @@ function Invoke-SettingItem($Item, [string]$DataDir, [string]$BundleDir, [string
             if ($prevOut -match '([0-9a-fA-F-]{36})') { $prevGuid = $Matches[1] }
             & powercfg.exe /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) {
-                & powercfg.exe /duplicatescheme 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>&1 | Out-Null
-                & powercfg.exe /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>&1 | Out-Null
+                # 部分精简/定制系统内置高性能方案不存在：复制内置方案会得到一个新 GUID，必须解析新 GUID 再激活
+                $dupOut = (& powercfg.exe /duplicatescheme 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>&1 | Out-String)
+                $newGuid = ''
+                if ($dupOut -match '([0-9a-fA-F-]{36})') { $newGuid = $Matches[1] }
+                if ($newGuid) { & powercfg.exe /setactive $newGuid 2>&1 | Out-Null }
             }
             if ($LASTEXITCODE -ne 0) { throw 'powercfg 切换电源计划失败' }
             return [pscustomobject]@{ status='success'; message='已切换为“高性能”电源计划（原方案 GUID 已备份）。'; freedBytes=[int64]0; undoData=@{ type='power_scheme'; guid=$prevGuid } }
@@ -584,8 +600,9 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
             if (-not $fresh) { return [pscustomobject]@{ status='skipped'; message='缓存定义已失效'; freedBytes=[int64]0; undoData=$null } }
             if ($fresh.blocked) { return [pscustomobject]@{ status='skipped'; message=$fresh.blockReason; freedBytes=[int64]0; undoData=$null } }
             if ($fresh.method -eq 'recyclebin') {
-                Clear-RecycleBin -ErrorAction Stop
-                return [pscustomobject]@{ status='success'; message='回收站已清空（不可恢复，执行前已确认）。'; freedBytes=[int64]$Item.expectedBytes; undoData=$null }
+                # 必须加 -Force：Clear-RecycleBin 默认 ConfirmImpact=High，在无窗口子进程中会因确认提示挂起或抛异常
+                Clear-RecycleBin -Force -ErrorAction Stop
+                return [pscustomobject]@{ status='success'; message='回收站已清空（不可恢复，执行前已确认）。'; freedBytes=[int64]$fresh.reclaimableBytes; undoData=$null }
             }
             if ($fresh.method -eq 'native') {
                 $r = Invoke-NativeCacheClean $fresh
@@ -632,10 +649,13 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
                 Save-QuarantinedStartupRecords $DataDir $list
                 return [pscustomobject]@{ status='success'; message='已移入维护中心隔离区（未删除快捷方式），可随时恢复。'; freedBytes=[int64]0; undoData=@{ type='startup_quarantine'; id=$fresh.id; quarantineFile=$dest; originalPath=$src } }
             }
-            $apprPath = if ($fresh.approvedPath) { [string]$fresh.approvedPath } else { [string]$fresh.registryPath }
+            $apprPath = if ($fresh.approvedPath) { [string]$fresh.approvedPath } else { '' }
             $valName = [string]$fresh.valueName
-            if (-not $fresh.approvedPath) {
-                if ($fresh.registryPath -match '(?i)^(.*)\\CurrentVersion\\Run(32)?$') { $apprPath = $Matches[1] + '\CurrentVersion\Explorer\StartupApproved\Run' }
+            if (-not $apprPath -and $fresh.registryPath -match '(?i)^(.*)\\CurrentVersion\\Run(32)?$') {
+                $apprPath = $Matches[1] + '\CurrentVersion\Explorer\StartupApproved\Run'
+            }
+            if ($apprPath -notmatch '(?i)\\StartupApproved\\Run(32)?$') {
+                return [pscustomobject]@{ status='skipped'; message='无法确定该项的启动审批注册表位置，为避免误写 Run 键已跳过'; freedBytes=[int64]0; undoData=$null }
             }
             $rec = New-RegistryBackupRecord $apprPath $valName
             $bytes = New-Object byte[] 12
@@ -674,6 +694,7 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
             return [pscustomobject]@{ status='success'; message='已重新启用自启动。'; freedBytes=[int64]0; undoData=@{ type='registry_values'; values=@($rec) } }
         }
         'service.manual' {
+            if (-not (Test-CurrentProcessAdmin)) { return [pscustomobject]@{ status='failed'; message='需要管理员权限才能修改服务启动类型（请使用“维护中心-管理员.cmd”）'; freedBytes=[int64]0; undoData=$null } }
             $sv = Get-CimInstance Win32_Service -Filter ("Name='" + ([string]$Item.id -replace "'", "''") + "'") -ErrorAction Stop
             if (-not $sv) { return [pscustomobject]@{ status='skipped'; message='服务不存在'; freedBytes=[int64]0; undoData=$null } }
             $prevMode = [string]$sv.StartMode; $wasRunning = ([string]$sv.State -eq 'Running')
@@ -681,6 +702,7 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
             return [pscustomobject]@{ status='success'; message="已改为手动启动（原：$prevMode）。当前运行状态保持不变，重启后不再自动拉起。"; freedBytes=[int64]0; undoData=@{ type='service'; name=[string]$Item.id; startMode=$prevMode; wasRunning=$wasRunning } }
         }
         'service.auto' {
+            if (-not (Test-CurrentProcessAdmin)) { return [pscustomobject]@{ status='failed'; message='需要管理员权限才能修改服务启动类型（请使用“维护中心-管理员.cmd”）'; freedBytes=[int64]0; undoData=$null } }
             $sv = Get-CimInstance Win32_Service -Filter ("Name='" + ([string]$Item.id -replace "'", "''") + "'") -ErrorAction Stop
             if (-not $sv) { return [pscustomobject]@{ status='skipped'; message='服务不存在'; freedBytes=[int64]0; undoData=$null } }
             $prevMode = [string]$sv.StartMode; $wasRunning = ([string]$sv.State -eq 'Running')
@@ -704,6 +726,7 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
         'task.enable' {
             $full = [string]$Item.id
             $idx = $full.LastIndexOf('\')
+            if ($idx -lt 0) { return [pscustomobject]@{ status='skipped'; message="任务路径无法解析：$full"; freedBytes=[int64]0; undoData=$null } }
             $tp = $full.Substring(0, $idx + 1); $tn = $full.Substring($idx + 1)
             Enable-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction Stop | Out-Null
             return [pscustomobject]@{ status='success'; message='已启用该计划任务。'; freedBytes=[int64]0; undoData=@{ type='task_state'; taskPath=$tp; taskName=$tn; enabled=$false } }
@@ -717,7 +740,10 @@ function Invoke-OneActionItem($Item, [hashtable]$Ctx, [string]$DataDir, [string]
         'process.close' {
             $proc = Get-Process -Id ([int]$Item.id) -ErrorAction SilentlyContinue
             if (-not $proc) { return [pscustomobject]@{ status='skipped'; message='该进程已自行退出'; freedBytes=[int64]0; undoData=$null } }
-            if ($proc.MainWindowHandle -eq 0 -or $proc.ProcessName -in @('explorer', 'svchost', 'csrss', 'lsass', 'System', 'services')) {
+            if ($Item.PSObject.Properties['processName'] -and $Item.processName -and $proc.ProcessName -ne [string]$Item.processName) {
+                return [pscustomobject]@{ status='skipped'; message="原 PID 已被其他程序复用（当前为 $($proc.ProcessName)），为保护数据已拒绝关闭，请重新体检后再试"; freedBytes=[int64]0; undoData=$null }
+            }
+            if ($proc.MainWindowHandle -eq 0 -or $proc.ProcessName -in @('explorer', 'svchost', 'csrss', 'lsass', 'System', 'services', 'dwm', 'winlogon', 'smss')) {
                 return [pscustomobject]@{ status='skipped'; message='出于安全保护，拒绝关闭无独立窗口或系统关键进程'; freedBytes=[int64]0; undoData=$null }
             }
             $sent = $proc.CloseMainWindow()
@@ -776,7 +802,7 @@ function Invoke-UndoData($UndoData, [string]$BundleDir, [string]$ProjectRoot) {
     if (-not $UndoData) { return [pscustomobject]@{ status='skipped'; message='此项不可自动撤销（如需找回请手动操作）'; freedBytes=[int64]0 } }
     switch ([string]$UndoData.type) {
         'registry_values' { Restore-RegistryRecords $UndoData.values; return [pscustomobject]@{ status='success'; message='已恢复修改前的注册表值。'; freedBytes=[int64]0 } }
-        'power_scheme' { if ($UndoData.guid) { & powercfg.exe /setactive ([string]$UndoData.guid) 2>&1 | Out-Null }; return [pscustomobject]@{ status='success'; message='已恢复原电源计划。'; freedBytes=[int64]0 } }
+        'power_scheme' { if ($UndoData.guid) { & powercfg.exe /setactive ([string]$UndoData.guid) 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { throw '恢复原电源计划失败' } }; return [pscustomobject]@{ status='success'; message='已恢复原电源计划。'; freedBytes=[int64]0 } }
         'pagefile_auto' { if (-not (Test-CurrentProcessAdmin)) { throw '需要管理员权限' }; $cs = Get-CimInstance Win32_ComputerSystem; Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = [bool]$UndoData.value } -ErrorAction Stop; return [pscustomobject]@{ status='success'; message='已恢复分页文件设置，重启后完全生效。'; freedBytes=[int64]0 } }
         'service' {
             Set-Service -Name ([string]$UndoData.name) -StartupType ([string]$UndoData.startMode) -ErrorAction Stop
@@ -803,13 +829,18 @@ function Invoke-UndoData($UndoData, [string]$BundleDir, [string]$ProjectRoot) {
             return [pscustomobject]@{ status='success'; message='已将启动快捷方式恢复到原启动文件夹。'; freedBytes=[int64]0 }
         }
         'schedule_restore' {
+            $rootData = Split-Path -Parent (Split-Path -Parent $BundleDir)
             if ([bool]$UndoData.existed -and $UndoData.xmlFile -and (Test-Path -LiteralPath ([string]$UndoData.xmlFile))) {
                 $xml = [System.IO.File]::ReadAllText([string]$UndoData.xmlFile, [System.Text.Encoding]::UTF8)
                 Register-ScheduledTask -TaskName $script:WeeklyReminderTaskName -TaskPath '\' -Xml $xml -ErrorAction Stop -Force | Out-Null
+                # 同步恢复 reminder-config.json 启用状态，否则任务虽回来了但 Reminder.ps1 会因 enabled=false 直接退出
+                $stNow = Get-WeeklyReminderStatus $rootData $ProjectRoot
+                Write-JsonFile -Path (Join-Path $rootData 'reminder-config.json') -Data ([pscustomobject]@{ enabled=$true; dayOfWeek=$stNow.dayOfWeek; time=$stNow.time; updatedAt=(Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }) -Depth 4
             } elseif (-not [bool]$UndoData.existed) {
                 Unregister-ScheduledTask -TaskName $script:WeeklyReminderTaskName -Confirm:$false -ErrorAction SilentlyContinue
+                Write-JsonFile -Path (Join-Path $rootData 'reminder-config.json') -Data ([pscustomobject]@{ enabled=$false; updatedAt=(Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }) -Depth 4
             }
-            return [pscustomobject]@{ status='success'; message='已恢复计划任务原状态。'; freedBytes=[int64]0 }
+            return [pscustomobject]@{ status='success'; message='已恢复计划任务及其提醒开关原状态。'; freedBytes=[int64]0 }
         }
     }
     return [pscustomobject]@{ status='skipped'; message='未识别的恢复类型'; freedBytes=[int64]0 }
@@ -846,7 +877,7 @@ function Invoke-PlanPrepare([string]$DataDir, $Request, [string]$ProjectRoot) {
         elseif ($k0 -like 'service.*') { if (-not $sections.Contains('service')) { $sections.Add('service') } }
         elseif ($k0 -like 'task.*') { if (-not $sections.Contains('task')) { $sections.Add('task') } }
         elseif ($k0 -eq 'cleanup') { if (-not $sections.Contains('cleanup')) { $sections.Add('cleanup') } }
-        elseif ($k0 -like 'setting.*') { if (-not $sections.Contains('setting')) { $sections.Add('setting') } }
+        elseif ($k0 -like 'setting.*' -or $k0 -like 'system.*') { if (-not $sections.Contains('setting')) { $sections.Add('setting') } }
     }
     $catalog = Get-MaintenanceCatalog $DataDir -FreshCaches -Sections @($sections)
     $map = @{}
@@ -861,7 +892,7 @@ function Invoke-PlanPrepare([string]$DataDir, $Request, [string]$ProjectRoot) {
         $desc = $map[$key]
         # 深拷贝通过 JSON 序列化，避免后续写入 options 时修改共享引用
         $copy = ($desc | ConvertTo-Json -Depth 12 -Compress | ConvertFrom-Json)
-        if ($copy.kind -eq 'schedule.install') { $copy.options = (ConvertTo-ScheduleOptions $req.options) }
+        if ($copy.kind -eq 'schedule.install') { $copy | Add-Member -NotePropertyName options -NotePropertyValue (ConvertTo-ScheduleOptions $req.options) -Force }
         if ($copy.taskPath -eq $null -and $copy.id) {
             if ($copy.kind -eq 'task.disable') {
                 $full = [string]$copy.id; $idx = $full.LastIndexOf('\')
@@ -903,6 +934,36 @@ function Invoke-PlanPrepare([string]$DataDir, $Request, [string]$ProjectRoot) {
 function Invoke-PlanExecute([string]$DataDir, $Request, [string]$ProjectRoot) {
     $planId = [string]$Request.planId
     if ($planId -notmatch '^[0-9a-fA-F]{32}$') { throw '非法 planId' }
+    $m = New-Object System.Threading.Mutex($false, ("Local\PCMCPlan" + $planId))
+    $locked = $false
+    try {
+        $locked = $m.WaitOne(300000, $false)
+        if (-not $locked) { throw '同一维护计划正在另一个窗口执行中，请稍候' }
+        return (Invoke-PlanExecuteCore $DataDir $Request $ProjectRoot)
+    } finally {
+        if ($locked) { try { $m.ReleaseMutex() } catch { } }
+        $m.Dispose()
+    }
+}
+
+function Invoke-UndoExecute([string]$DataDir, $Request, [string]$ProjectRoot) {
+    $planId = [string]$Request.planId
+    if ($planId -notmatch '^[0-9a-fA-F]{32}$') { throw '非法 planId' }
+    $m = New-Object System.Threading.Mutex($false, ("Local\PCMCPlan" + $planId))
+    $locked = $false
+    try {
+        $locked = $m.WaitOne(300000, $false)
+        if (-not $locked) { throw '同一恢复计划正在另一个窗口执行中，请稍候' }
+        return (Invoke-UndoExecuteCore $DataDir $Request $ProjectRoot)
+    } finally {
+        if ($locked) { try { $m.ReleaseMutex() } catch { } }
+        $m.Dispose()
+    }
+}
+
+function Invoke-PlanExecuteCore([string]$DataDir, $Request, [string]$ProjectRoot) {
+    $planId = [string]$Request.planId
+    if ($planId -notmatch '^[0-9a-fA-F]{32}$') { throw '非法 planId' }
     if ([string]$Request.confirmPhrase -cne '确认') { throw '确认短语不正确，未执行任何操作' }
     $planPath = Join-Path $DataDir "plans\$planId.json"
     $plan = Read-JsonFile -Path $planPath -Default $null
@@ -936,7 +997,8 @@ function Invoke-PlanExecute([string]$DataDir, $Request, [string]$ProjectRoot) {
     $ctx = @{ caches=@{}; startup=@{}; services=@{}; tasks=@{} }
     $enabledItems = @($plan.items | Where-Object { [bool]$_.enabled })
     if (@($enabledItems | Where-Object { $_.kind -eq 'cleanup' }).Count -gt 0) {
-        foreach ($c in @(Get-CacheCandidates)) { $ctx.caches[$c.id] = $c }
+        # 使用毫秒级实时缓存定义（含 exe/nativeArgs/paths/blocked），无需再花十几秒遍历体积
+        foreach ($c in @(Get-CacheDefinitions)) { $ctx.caches[$c.id] = $c }
     }
     if (@($enabledItems | Where-Object { ([string]$_.kind).StartsWith('startup.') }).Count -gt 0) {
         foreach ($s in @((Get-StartupData $DataDir).items)) { $ctx.startup[$s.id] = $s }
@@ -1029,7 +1091,7 @@ function Invoke-UndoPrepare([string]$DataDir, $Request, [string]$ProjectRoot) {
     return [pscustomobject]@{ planId=$undoPlanId; kind='undo'; targetBundleId=$bundleId; createdAt=$plan.createdAt; expiresAt=$now.AddMinutes(15).ToString('yyyy-MM-dd HH:mm:ss'); items=$outItems; executableCount=$outItems.Count; totalCount=$outItems.Count; confirmPhrase='确认'; planFile=$null }
 }
 
-function Invoke-UndoExecute([string]$DataDir, $Request, [string]$ProjectRoot) {
+function Invoke-UndoExecuteCore([string]$DataDir, $Request, [string]$ProjectRoot) {
     $planId = [string]$Request.planId
     if ($planId -notmatch '^[0-9a-fA-F]{32}$') { throw '非法 planId' }
     if ([string]$Request.confirmPhrase -cne '确认') { throw '确认短语不正确，未执行任何恢复操作' }

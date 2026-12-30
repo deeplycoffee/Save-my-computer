@@ -52,7 +52,12 @@ function Get-ShortHash([string]$Text) {
 
 function ConvertTo-FullPathSafe([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
-    try { return [System.IO.Path]::GetFullPath($Path.Trim()).TrimEnd('\') } catch { return $null }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path.Trim())
+        # 保留驱动器根目录末尾反斜杠（C:\ 不能被裁成 C:，否则 GetFullPath('C:') 语义随当前目录漂移）
+        if ($full.Length -gt 3 -or -not $full.EndsWith('\')) { $full = $full.TrimEnd('\') }
+        return $full
+    } catch { return $null }
 }
 
 function Test-IsReparsePoint($Item) {
@@ -63,7 +68,8 @@ function Test-PathUnderRoot([string]$Path, [string]$Root) {
     $p = ConvertTo-FullPathSafe $Path
     $r = ConvertTo-FullPathSafe $Root
     if (-not $p -or -not $r) { return $false }
-    return ($p.Length -gt $r.Length -and $p.StartsWith($r + '\', [System.StringComparison]::OrdinalIgnoreCase))
+    $prefix = $(if ($r.EndsWith('\')) { $r } else { $r + '\' })
+    return ($p.Length -gt $r.Length -and $p.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase))
 }
 
 function Get-FolderUsage {
@@ -171,8 +177,8 @@ function Clear-SafeCacheContents {
     )
     $fullTarget = ConvertTo-FullPathSafe $TargetPath
     if (-not $fullTarget -or $fullTarget.Length -lt 4) { throw "非法清理路径: $TargetPath" }
-    $driveRoot = [System.IO.Path]::GetPathRoot($fullTarget).TrimEnd('\')
-    if ($fullTarget.Equals($driveRoot, [System.StringComparison]::OrdinalIgnoreCase)) { throw "禁止清理磁盘根目录" }
+    $driveRoot = ([System.IO.Path]::GetPathRoot($fullTarget)).TrimEnd('\')
+    if ($fullTarget.TrimEnd('\').Equals($driveRoot, [System.StringComparison]::OrdinalIgnoreCase)) { throw "禁止清理磁盘根目录" }
 
     $matchedTarget = $false
     foreach ($allowed in $AllowedExactTargets) {
@@ -255,21 +261,47 @@ function Clear-SafeCacheContents {
     return [pscustomobject]@{ FreedBytes = $freed; DeletedFiles = $deletedFiles; RemovedEmptyDirs = $removedDirs; SkippedFiles = $skipped; ErrorSamples = @($errors) }
 }
 
+function ConvertTo-ProcessArgString([string[]]$Arguments) {
+    # CommandLineToArgvW 规则：仅当参数含空白或为空时加引号（避免把 cmd.exe 的 /c 变成 "/c"）
+    $parts = foreach ($a in @($Arguments)) {
+        $s = [string]$a
+        if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { $s }
+        else {
+            $esc = [regex]::Replace($s, '(\\*)"', '$1$1\"')
+            $esc = [regex]::Replace($esc, '(\\+)$', '$1$1')
+            '"' + $esc + '"'
+        }
+    }
+    return (@($parts) -join ' ')
+}
+
 function Invoke-NativeProcess {
     param([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMs = 120000)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $FilePath
-    foreach ($a in $Arguments) { $psi.Arguments += (' "' + ($a -replace '"', '\"') + '"') }
-    $psi.Arguments = $psi.Arguments.TrimStart()
+    $ext = [System.IO.Path]::GetExtension($FilePath).ToLowerInvariant()
+    if ($ext -eq '.cmd' -or $ext -eq '.bat') {
+        # UseShellExecute=$false 不能直接运行批处理脚本，必须经 cmd.exe /d /s /c 调用
+        $inner = '"' + $FilePath + '"'
+        $argLine = ConvertTo-ProcessArgString $Arguments
+        if ($argLine) { $inner += ' ' + $argLine }
+        $psi.FileName = (Join-Path $env:WINDIR 'System32\cmd.exe')
+        $psi.Arguments = '/d /s /c "' + $inner + '"'
+    } else {
+        $psi.FileName = $FilePath
+        $psi.Arguments = (ConvertTo-ProcessArgString $Arguments)
+    }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         [void]$p.Start()
+        # 立即关闭标准输入：防止外部命令（如 DISM / npm / pip）在隐藏窗口下等待键盘输入而卡死到超时
+        try { $p.StandardInput.Close() } catch { }
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($TimeoutMs)) {
@@ -277,8 +309,8 @@ function Invoke-NativeProcess {
             return [pscustomobject]@{ ExitCode = -1; TimedOut = $true; StdOut = ''; StdErr = '操作超时已终止'; DurationMs = $sw.ElapsedMilliseconds }
         }
         $p.WaitForExit()
-        $out = $outTask.Result
-        $err = $errTask.Result
+        $out = ($outTask.Result -replace "`0", '')
+        $err = ($errTask.Result -replace "`0", '')
         return [pscustomobject]@{ ExitCode = $p.ExitCode; TimedOut = $false; StdOut = $out; StdErr = $err; DurationMs = $sw.ElapsedMilliseconds }
     } finally {
         $p.Dispose()
@@ -321,7 +353,7 @@ function Backup-RegistryKey {
 function Set-RegistryDwordValue {
     param([string]$Path, [string]$Name, [int]$Value)
     if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
-    New-ItemProperty -LiteralPath $Path -Name $Name -PropertyType DWord -Value $Value -Force -Force | Out-Null
+    New-ItemProperty -LiteralPath $Path -Name $Name -PropertyType DWord -Value $Value -Force | Out-Null
 }
 
 function Add-AuditRecord {

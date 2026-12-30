@@ -1,6 +1,6 @@
 {
   "idleTimeoutMinutes": 10,
-  "projectRoots": ["C:\\code"],
+  "projectRoots": null,
   "staleNodeModulesDays": 90,
   "scheduleDay": "Sunday",
   "scheduleTime": "20:00",
